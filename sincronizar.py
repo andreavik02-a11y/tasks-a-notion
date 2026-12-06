@@ -18,6 +18,7 @@ headers = {
 }
 
 PRIORIDADES = {0: "A", 1: "B", 2: "C"}
+COLUMNA_MADRE = "Proyecto o Actividad Grande"
 
 def descargar_ultimo_respaldo():
     creds = service_account.Credentials.from_service_account_info(
@@ -46,21 +47,9 @@ def descargar_ultimo_respaldo():
     fh.seek(0)
     return json.loads(fh.read().decode("utf-8"))
 
-def obtener_info_db():
+def obtener_tipo_etiquetas():
     res = requests.get(f"https://api.notion.com/v1/databases/{DATABASE_ID}", headers=headers).json()
-    props = res.get("properties", {})
-    tipo_etiquetas = props.get("Tipo de Tarea", {}).get("type", "select")
-    
-    # Buscar exactamente la columna de relación hacia la tarea madre ("Proyecto o Actividad")
-    prop_padre = None
-    for nombre, info in props.items():
-        if info.get("type") == "relation":
-            nombre_low = nombre.lower()
-            if "proyecto" in nombre_low or "parent" in nombre_low or "madre" in nombre_low:
-                prop_padre = nombre
-                break
-    print(f"Columna padre detectada en Notion: {prop_padre}")
-    return tipo_etiquetas, prop_padre
+    return res.get("properties", {}).get("Tipo de Tarea", {}).get("type", "select")
 
 def buscar_pagina_existente(task_uuid):
     if not task_uuid:
@@ -73,7 +62,7 @@ def buscar_pagina_existente(task_uuid):
 
 datos = descargar_ultimo_respaldo()
 data_block = datos.get("data", {})
-tipo_col_etiquetas, prop_relacion_padre = obtener_info_db()
+tipo_col_etiquetas = obtener_tipo_etiquetas()
 
 # Mapear listas
 listas = {}
@@ -101,8 +90,10 @@ mapa_tasks_a_notion = {}
 def obtener_uuid_tarea(item):
     t = item["task"]
     caldav_info = item.get("caldavTasks", [])
+    google_info = item.get("google", [])
     raw_id = (
         t.get("uuid")
+        or (google_info[0].get("remoteId") if google_info else None)
         or (caldav_info[0].get("remoteId") if caldav_info else None)
         or (caldav_info[0].get("object") if caldav_info else None)
         or f"task_{t.get('id')}_{t.get('creationDate', '')}"
@@ -112,18 +103,31 @@ def obtener_uuid_tarea(item):
 def obtener_ref_padre(item):
     t = item["task"]
     google_info = item.get("google", [])
-    # Revisar todas las formas en que Tasks.org guarda la tarea madre
+    caldav_info = item.get("caldavTasks", [])
+    
+    # Buscar en Google Tasks
+    if google_info:
+        g = google_info[0]
+        for k in ["parentRemoteId", "parent_remote_id", "parent"]:
+            if g.get(k):
+                return str(g[k])
+    # Buscar en CalDAV
+    if caldav_info:
+        c = caldav_info[0]
+        for k in ["parent", "parentUuid"]:
+            if c.get(k):
+                return str(c[k])
+    # Buscar en la tarea base
     if t.get("parentUuid"):
         return str(t["parentUuid"])
     if t.get("parent") and int(t["parent"]) > 0:
         return str(t["parent"])
-    if google_info and google_info[0].get("parent"):
-        return str(google_info[0]["parent"])
     return None
 
 def procesar_tarea(item, notion_parent_page_id=None):
     t = item["task"]
     caldav_info = item.get("caldavTasks", [])
+    google_info = item.get("google", [])
     uuid = obtener_uuid_tarea(item)
     
     titulo = t.get("title", "Sin título")
@@ -133,7 +137,6 @@ def procesar_tarea(item, notion_parent_page_id=None):
 
     # Detectar lista/proyecto
     nombre_lista = "Personal"
-    google_info = item.get("google", [])
     if caldav_info:
         cal_id = str(caldav_info[0].get("calendar", ""))
         nombre_lista = listas.get(cal_id, "Personal")
@@ -179,9 +182,9 @@ def procesar_tarea(item, notion_parent_page_id=None):
         else:
             propiedades["Tipo de Tarea"] = {"select": {"name": nombres_etiquetas[0]}}
 
-    # Vincular sub-ítem a su tarea madre
-    if notion_parent_page_id and prop_relacion_padre:
-        propiedades[prop_relacion_padre] = {"relation": [{"id": notion_parent_page_id}]}
+    # Vincular sub-ítem a su tarea madre en "Proyecto o Actividad Grande"
+    if notion_parent_page_id:
+        propiedades[COLUMNA_MADRE] = {"relation": [{"id": notion_parent_page_id}]}
 
     due_ts = t.get("dueDate", 0)
     if due_ts and due_ts > 0:
@@ -199,7 +202,6 @@ def procesar_tarea(item, notion_parent_page_id=None):
     
     if res.status_code in (200, 201):
         nueva_page_id = res.json()["id"]
-        # Guardar todas las posibles claves de identificación de esta tarea madre
         mapa_tasks_a_notion[uuid] = nueva_page_id
         if t.get("id") is not None:
             mapa_tasks_a_notion[str(t["id"])] = nueva_page_id
@@ -219,13 +221,10 @@ for item in todas_las_tareas:
     else:
         madres.append(item)
 
-print(f"Tareas madre: {len(madres)} | Subtareas hijas: {len(hijas)}")
-
 for m in madres:
     procesar_tarea(m)
 
 for h in hijas:
     ref = obtener_ref_padre(h)
     notion_padre_id = mapa_tasks_a_notion.get(ref)
-    print(f"Subtarea '{h['task'].get('title')}' -> ref padre: {ref} -> Notion ID: {notion_padre_id}")
     procesar_tarea(h, notion_parent_page_id=notion_padre_id)
