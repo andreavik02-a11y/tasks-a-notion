@@ -37,8 +37,6 @@ def descargar_ultimo_respaldo():
     if not archivos:
         raise Exception("No se encontró ningún archivo de respaldo .json en Drive.")
     
-    print(f"Leyendo respaldo: {archivos[0]['name']} ({archivos[0]['createdTime']})")
-    
     request = service.files().get_media(fileId=archivos[0]["id"])
     fh = io.BytesIO()
     downloader = MediaIoBaseDownload(fh, request)
@@ -93,8 +91,8 @@ def obtener_uuid_tarea(item):
     google_info = item.get("google", [])
     raw_id = (
         t.get("uuid")
-        or (google_info[0].get("remoteId") if google_info else None)
         or (caldav_info[0].get("remoteId") if caldav_info else None)
+        or (google_info[0].get("remoteId") if google_info else None)
         or (caldav_info[0].get("object") if caldav_info else None)
         or f"task_{t.get('id')}_{t.get('creationDate', '')}"
     )
@@ -105,21 +103,32 @@ def obtener_ref_padre(item):
     google_info = item.get("google", [])
     caldav_info = item.get("caldavTasks", [])
     
-    if google_info:
-        g = google_info[0]
-        for k in ["parentRemoteId", "parent_remote_id", "parent", "parentUuid"]:
-            if g.get(k) and str(g[k]) != "0":
-                return str(g[k])
     if caldav_info:
         c = caldav_info[0]
-        for k in ["parent", "parentUuid", "parentRemoteId"]:
+        for k in ["remoteParent", "parent", "parentUuid", "parentRemoteId"]:
             if c.get(k) and str(c[k]) != "0":
                 return str(c[k])
+    if google_info:
+        g = google_info[0]
+        for k in ["remoteParent", "parentRemoteId", "parent_remote_id", "parent", "parentUuid"]:
+            if g.get(k) and str(g[k]) != "0":
+                return str(g[k])
     if t.get("parentUuid"):
         return str(t["parentUuid"])
     if t.get("parent") and int(t["parent"]) > 0:
         return str(t["parent"])
     return None
+
+def esta_completada(t):
+    for campo in ["completed", "completionDate", "completedDate"]:
+        val = t.get(campo)
+        if isinstance(val, bool) and val:
+            return True
+        if isinstance(val, (int, float)) and val > 0:
+            return True
+        if isinstance(val, str) and val.strip() not in ("", "0", "false", "False", "None"):
+            return True
+    return False
 
 def procesar_tarea(item, notion_parent_page_id=None):
     t = item["task"]
@@ -128,13 +137,11 @@ def procesar_tarea(item, notion_parent_page_id=None):
     uuid = obtener_uuid_tarea(item)
     
     titulo = t.get("title", "Sin título")
-    
-    # Diagnóstico para ver cómo guarda Tasks.org las subtareas
-    if titulo in ["Tarea", "Apuntes de clases", "Prueba 2"]:
-        print(f"DEBUG '{titulo}': task_keys={ {k:v for k,v in t.items() if 'parent' in k.lower() or 'id' in k.lower() or 'uuid' in k.lower()} } | google={google_info} | caldav={caldav_info}")
+    if titulo == "Prueba":
+        print(f"DEBUG 'Prueba' completado: { {k:v for k,v in t.items() if 'comp' in k.lower() or 'stat' in k.lower()} }")
 
     descripcion = t.get("notes", "") or ""
-    hecho = (t.get("completed", 0) or 0) > 0
+    hecho = esta_completada(t)
     prioridad = PRIORIDADES.get(t.get("priority"))
 
     nombre_lista = "Personal"
@@ -206,8 +213,8 @@ def procesar_tarea(item, notion_parent_page_id=None):
             mapa_tasks_a_notion[str(t["id"])] = nueva_page_id
         if t.get("uuid"):
             mapa_tasks_a_notion[str(t["uuid"])] = nueva_page_id
-        if google_info and google_info[0].get("remoteId"):
-            mapa_tasks_a_notion[str(google_info[0]["remoteId"])] = nueva_page_id
+        if caldav_info and caldav_info[0].get("remoteId"):
+            mapa_tasks_a_notion[str(caldav_info[0]["remoteId"])] = nueva_page_id
     else:
         print(f"Error con tarea '{titulo}': {res.text}")
 
