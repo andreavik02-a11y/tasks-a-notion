@@ -47,9 +47,28 @@ def descargar_ultimo_respaldo():
     fh.seek(0)
     return json.loads(fh.read().decode("utf-8"))
 
-def obtener_tipo_etiquetas():
+def obtener_esquema_db():
     res = requests.get(f"https://api.notion.com/v1/databases/{DATABASE_ID}", headers=headers).json()
-    return res.get("properties", {}).get("Tipo de Tarea", {}).get("type", "select")
+    props = res.get("properties", {})
+    
+    tipo_etiquetas = props.get("Tipo de Tarea", {}).get("type", "select")
+    
+    # Detectar automáticamente el nombre exacto de la columna checkbox (ej. Terminado, Terminada, Hecho)
+    col_checkbox = None
+    for nombre, info in props.items():
+        if info.get("type") == "checkbox":
+            col_checkbox = nombre
+            break
+            
+    # Detectar el nombre exacto del estado final (Completada vs Completado)
+    estado_completado = "Completada"
+    opciones_status = props.get("Estado", {}).get("status", {}).get("options", [])
+    for op in opciones_status:
+        if "complet" in op.get("name", "").lower() or "termin" in op.get("name", "").lower():
+            estado_completado = op["name"]
+            break
+
+    return tipo_etiquetas, col_checkbox, estado_completado
 
 def buscar_pagina_existente(task_uuid):
     if not task_uuid:
@@ -62,7 +81,7 @@ def buscar_pagina_existente(task_uuid):
 
 datos = descargar_ultimo_respaldo()
 data_block = datos.get("data", {})
-tipo_col_etiquetas = obtener_tipo_etiquetas()
+tipo_col_etiquetas, col_checkbox, estado_completado = obtener_esquema_db()
 
 listas = {}
 for l in data_block.get("caldavCalendars", []):
@@ -137,9 +156,6 @@ def procesar_tarea(item, notion_parent_page_id=None):
     uuid = obtener_uuid_tarea(item)
     
     titulo = t.get("title", "Sin título")
-    if titulo == "Prueba":
-        print(f"DEBUG 'Prueba' completado: { {k:v for k,v in t.items() if 'comp' in k.lower() or 'stat' in k.lower()} }")
-
     descripcion = t.get("notes", "") or ""
     hecho = esta_completada(t)
     prioridad = PRIORIDADES.get(t.get("priority"))
@@ -172,13 +188,15 @@ def procesar_tarea(item, notion_parent_page_id=None):
 
     propiedades = {
         "Actividad": {"title": [{"text": {"content": titulo}}]},
-        "Hecho": {"checkbox": hecho},
-        "Estado": {"status": {"name": "Completada" if hecho else "No iniciada"}},
+        "Estado": {"status": {"name": estado_completado if hecho else "No iniciada"}},
         "Categoría": {"select": {"name": categoria}},
         "Materia": {"select": {"name": materia}},
         "Descripción": {"rich_text": [{"text": {"content": descripcion}}]},
         "ID_Tasks": {"rich_text": [{"text": {"content": uuid}}]}
     }
+
+    if col_checkbox:
+        propiedades[col_checkbox] = {"checkbox": hecho}
 
     if prioridad:
         propiedades["Prioridad"] = {"select": {"name": prioridad}}
