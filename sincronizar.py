@@ -95,11 +95,12 @@ for item in data_block.get("tasks", []):
         g_id = str(google_info[0].get("list", ""))
         nombre_lista = listas.get(g_id, "Personal")
 
-    if nombre_lista.lower() == "personal":
+    # Regla actualizada: Personal/Lista predeterminada vs. Universidad
+    if nombre_lista.lower() in ["personal", "lista predeterminada", "default list"]:
         categoria = "Personal"
         materia = "No Aplica"
     else:
-        categoria = "Trabajo"
+        categoria = "Universidad"
         materia = nombre_lista
 
     tags_tarea = item.get("tags", [])
