@@ -168,9 +168,16 @@ def procesar_tarea(item, notion_parent_page_id=None):
         g_id = str(google_info[0].get("list", ""))
         nombre_lista = listas.get(g_id, "Personal")
 
-    if nombre_lista.lower() in ["personal", "lista predeterminada", "default list"]:
+    nombre_low = nombre_lista.lower()
+    if nombre_low in ["personal", "lista predeterminada", "default list"]:
         categoria = "Personal"
         materia = "No Aplica"
+    elif nombre_low.startswith(("curso -", "curso:", "idioma -", "hobby -")):
+        categoria = "Cursos"
+        materia = nombre_lista.split("-", 1)[-1].split(":", 1)[-1].strip()
+    elif nombre_low.startswith(("trabajo -", "trabajo:", "chamba -")):
+        categoria = "Trabajo"
+        materia = nombre_lista.split("-", 1)[-1].split(":", 1)[-1].strip()
     else:
         categoria = "Universidad"
         materia = nombre_lista
