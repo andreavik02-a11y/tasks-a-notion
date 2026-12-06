@@ -7,7 +7,6 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 import io
 
-# 1. Leer credenciales desde los secretos de GitHub
 NOTION_TOKEN = os.environ["NOTION_TOKEN"]
 DATABASE_ID = os.environ["DATABASE_ID"]
 GOOGLE_CREDS_JSON = json.loads(os.environ["GOOGLE_CREDENTIALS"])
@@ -26,7 +25,6 @@ def descargar_ultimo_respaldo():
     )
     service = build("drive", "v3", credentials=creds)
     
-    # Buscar el archivo .json más reciente dentro de las carpetas compartidas
     resultados = service.files().list(
         q="name contains '.json' and trashed = false",
         orderBy="modifiedTime desc",
@@ -56,20 +54,46 @@ def buscar_pagina_existente(task_uuid):
     return resultados[0]["id"] if resultados else None
 
 datos = descargar_ultimo_respaldo()
+data_block = datos.get("data", {})
 
-listas = {l["id"]: l["name"] for l in datos.get("data", {}).get("caldavCalendars", [])}
-etiquetas_map = {t["id"]: t["name"] for t in datos.get("data", {}).get("tagData", [])}
+# Mapear listas (soporta tanto CalDAV/local como Google Tasks)
+listas = {}
+for l in data_block.get("caldavCalendars", []):
+    clave = l.get("uuid") or l.get("cdl_uuid") or l.get("id")
+    if clave:
+        listas[str(clave)] = l.get("name", "Personal")
 
-for item in datos.get("data", {}).get("tasks", []):
+for g in data_block.get("googleTaskLists", []):
+    clave = g.get("remoteId") or g.get("id")
+    if clave:
+        listas[str(clave)] = g.get("title") or g.get("name", "Personal")
+
+# Mapear etiquetas
+etiquetas_map = {}
+for t in data_block.get("tagData", []):
+    clave = t.get("remoteId") or t.get("id")
+    if clave:
+        etiquetas_map[str(clave)] = t.get("name", "")
+
+for item in data_block.get("tasks", []):
     t = item["task"]
-    uuid = str(t.get("uuid", ""))
+    uuid = str(t.get("uuid") or t.get("id", ""))
     titulo = t.get("title", "Sin título")
     descripcion = t.get("notes", "") or ""
-    hecho = t.get("completed", 0) > 0
+    hecho = (t.get("completed", 0) or 0) > 0
     prioridad = PRIORIDADES.get(t.get("priority"))
 
+    # Detectar nombre de la lista/proyecto
+    nombre_lista = "Personal"
     caldav_info = item.get("caldavTasks", [])
-    nombre_lista = listas.get(caldav_info[0]["calendar"], "Personal") if caldav_info else "Personal"
+    google_info = item.get("google", [])
+    
+    if caldav_info:
+        cal_id = str(caldav_info[0].get("calendar", ""))
+        nombre_lista = listas.get(cal_id, "Personal")
+    elif google_info:
+        g_id = str(google_info[0].get("list", ""))
+        nombre_lista = listas.get(g_id, "Personal")
 
     if nombre_lista.lower() == "personal":
         categoria = "Personal"
@@ -79,7 +103,10 @@ for item in datos.get("data", {}).get("tasks", []):
         materia = nombre_lista
 
     tags_tarea = item.get("tags", [])
-    tipo_tarea = etiquetas_map.get(tags_tarea[0]["tagUid"]) if tags_tarea else None
+    tipo_tarea = None
+    if tags_tarea:
+        tag_id = str(tags_tarea[0].get("tagUid") or tags_tarea[0].get("tag_uid", ""))
+        tipo_tarea = etiquetas_map.get(tag_id)
 
     propiedades = {
         "Actividad": {"title": [{"text": {"content": titulo}}]},
@@ -104,9 +131,12 @@ for item in datos.get("data", {}).get("tasks", []):
 
     page_id = buscar_pagina_existente(uuid)
     if page_id:
-        requests.patch(f"https://api.notion.com/v1/pages/{page_id}", headers=headers, json={"properties": propiedades})
+        res = requests.patch(f"https://api.notion.com/v1/pages/{page_id}", headers=headers, json={"properties": propiedades})
     else:
-        requests.post("https://api.notion.com/v1/pages", headers=headers, json={
+        res = requests.post("https://api.notion.com/v1/pages", headers=headers, json={
             "parent": {"database_id": DATABASE_ID},
             "properties": propiedades
         })
+    
+    if res.status_code not in (200, 201):
+        print(f"Error con tarea '{titulo}': {res.text}")
