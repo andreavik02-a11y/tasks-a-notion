@@ -46,9 +46,18 @@ def descargar_ultimo_respaldo():
     fh.seek(0)
     return json.loads(fh.read().decode("utf-8"))
 
-def obtener_tipo_propiedad(nombre_prop):
+def obtener_info_db():
     res = requests.get(f"https://api.notion.com/v1/databases/{DATABASE_ID}", headers=headers).json()
-    return res.get("properties", {}).get(nombre_prop, {}).get("type", "select")
+    props = res.get("properties", {})
+    tipo_etiquetas = props.get("Tipo de Tarea", {}).get("type", "select")
+    # Detectar el nombre exacto de la columna de relación padre para sub-ítems
+    prop_padre = None
+    for nombre, info in props.items():
+        if info.get("type") == "relation" and info.get("relation", {}).get("database_id") == DATABASE_ID:
+            if "proyecto" in nombre.lower() or "parent" in nombre.lower() or "padre" in nombre.lower():
+                prop_padre = nombre
+                break
+    return tipo_etiquetas, prop_padre
 
 def buscar_pagina_existente(task_uuid):
     if not task_uuid:
@@ -61,7 +70,7 @@ def buscar_pagina_existente(task_uuid):
 
 datos = descargar_ultimo_respaldo()
 data_block = datos.get("data", {})
-tipo_col_etiquetas = obtener_tipo_propiedad("Tipo de Tarea")
+tipo_col_etiquetas, prop_relacion_padre = obtener_info_db()
 
 # Mapear listas
 listas = {}
@@ -78,49 +87,34 @@ for g in data_block.get("googleTaskLists", []):
 # Mapear etiquetas
 etiquetas_map = {}
 for t in data_block.get("tagData", []):
+    nombre_tag = t.get("name", "")
     for k in ["remoteId", "tagUid", "uuid", "id"]:
-        if t.get(k):
-            etiquetas_map[str(t[k])] = t.get("name", "")
+        if t.get(k) is not None:
+            etiquetas_map[str(t[k])] = nombre_tag
 
-# Agrupar subtareas por tarea madre
 todas_las_tareas = data_block.get("tasks", [])
-subtareas_por_padre = {}
-tareas_principales = []
 
-for item in todas_las_tareas:
-    t = item["task"]
-    padre_id = t.get("parent") or 0
-    if padre_id and padre_id > 0:
-        subtareas_por_padre.setdefault(padre_id, []).append(t)
-    else:
-        tareas_principales.append(item)
+# Guardar mapa de ID interno / UUID de Tasks -> Page ID de Notion
+mapa_tasks_a_notion = {}
 
-for item in tareas_principales:
+def obtener_uuid_tarea(item):
     t = item["task"]
     caldav_info = item.get("caldavTasks", [])
-    
-    # Generar ID único garantizado
     raw_id = (
         t.get("uuid")
         or (caldav_info[0].get("remoteId") if caldav_info else None)
         or (caldav_info[0].get("object") if caldav_info else None)
         or f"task_{t.get('id')}_{t.get('creationDate', '')}"
     )
-    uuid = str(raw_id)
+    return str(raw_id)
+
+def procesar_tarea(item, notion_parent_page_id=None):
+    t = item["task"]
+    caldav_info = item.get("caldavTasks", [])
+    uuid = obtener_uuid_tarea(item)
     
     titulo = t.get("title", "Sin título")
     descripcion = t.get("notes", "") or ""
-    
-    # Añadir subtareas a la descripción si existen
-    id_interno = t.get("id")
-    if id_interno in subtareas_por_padre:
-        lineas_sub = []
-        for sub in subtareas_por_padre[id_interno]:
-            check = "☑" if (sub.get("completed", 0) or 0) > 0 else "☐"
-            lineas_sub.append(f"{check} {sub.get('title', '')}")
-        bloque_sub = "Subtareas:\n" + "\n".join(lineas_sub)
-        descripcion = f"{descripcion}\n\n{bloque_sub}".strip()
-
     hecho = (t.get("completed", 0) or 0) > 0
     prioridad = PRIORIDADES.get(t.get("priority"))
 
@@ -141,12 +135,15 @@ for item in tareas_principales:
         categoria = "Universidad"
         materia = nombre_lista
 
-    # Extraer todas las etiquetas de la tarea
+    # Extraer todas las etiquetas
     nombres_etiquetas = []
     for tag_obj in item.get("tags", []):
-        for k in ["tagUid", "tag_uid", "remoteId", "id"]:
+        if tag_obj.get("name"):
+            nombres_etiquetas.append(tag_obj["name"])
+            continue
+        for k in ["tagUid", "tag_uid", "remoteId", "uuid", "id"]:
             val = tag_obj.get(k)
-            if val and str(val) in etiquetas_map:
+            if val is not None and str(val) in etiquetas_map:
                 nombres_etiquetas.append(etiquetas_map[str(val)])
                 break
 
@@ -169,6 +166,10 @@ for item in tareas_principales:
         else:
             propiedades["Tipo de Tarea"] = {"select": {"name": nombres_etiquetas[0]}}
 
+    # Si es subtarea y encontramos la columna de relación padre en Notion, vincularla
+    if notion_parent_page_id and prop_relacion_padre:
+        propiedades[prop_relacion_padre] = {"relation": [{"id": notion_parent_page_id}]}
+
     due_ts = t.get("dueDate", 0)
     if due_ts and due_ts > 0:
         fecha_iso = datetime.fromtimestamp(due_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -183,5 +184,34 @@ for item in tareas_principales:
             "properties": propiedades
         })
     
-    if res.status_code not in (200, 201):
+    if res.status_code in (200, 201):
+        nueva_page_id = res.json()["id"]
+        mapa_tasks_a_notion[uuid] = nueva_page_id
+        if t.get("id"):
+            mapa_tasks_a_notion[str(t["id"])] = nueva_page_id
+    else:
         print(f"Error con tarea '{titulo}': {res.text}")
+
+# Separar tareas madre de subtareas (revisando tanto parent numérico como parentUuid)
+madres = []
+hijas = []
+
+for item in todas_las_tareas:
+    t = item["task"]
+    parent_num = t.get("parent") or 0
+    parent_uuid = t.get("parentUuid") or ""
+    if (parent_num and parent_num > 0) or parent_uuid:
+        hijas.append(item)
+    else:
+        madres.append(item)
+
+# Paso 1: Sincronizar tareas madre
+for m in madres:
+    procesar_tarea(m)
+
+# Paso 2: Sincronizar subtareas vinculándolas a su tarea madre en Notion
+for h in hijas:
+    t = h["task"]
+    ref_padre = str(t.get("parentUuid") or t.get("parent") or "")
+    notion_padre_id = mapa_tasks_a_notion.get(ref_padre)
+    procesar_tarea(h, notion_parent_page_id=notion_padre_id)
