@@ -28,14 +28,16 @@ def descargar_ultimo_respaldo():
     
     resultados = service.files().list(
         q="name contains '.json' and trashed = false",
-        orderBy="modifiedTime desc",
+        orderBy="createdTime desc",
         pageSize=1,
-        fields="files(id, name)"
+        fields="files(id, name, createdTime)"
     ).execute()
     
     archivos = resultados.get("files", [])
     if not archivos:
         raise Exception("No se encontró ningún archivo de respaldo .json en Drive.")
+    
+    print(f"Leyendo respaldo: {archivos[0]['name']} ({archivos[0]['createdTime']})")
     
     request = service.files().get_media(fileId=archivos[0]["id"])
     fh = io.BytesIO()
@@ -64,7 +66,6 @@ datos = descargar_ultimo_respaldo()
 data_block = datos.get("data", {})
 tipo_col_etiquetas = obtener_tipo_etiquetas()
 
-# Mapear listas
 listas = {}
 for l in data_block.get("caldavCalendars", []):
     clave = l.get("uuid") or l.get("cdl_uuid") or l.get("id")
@@ -76,7 +77,6 @@ for g in data_block.get("googleTaskLists", []):
     if clave:
         listas[str(clave)] = g.get("title") or g.get("name", "Personal")
 
-# Mapear etiquetas
 etiquetas_map = {}
 for t in data_block.get("tagData", []):
     nombre_tag = t.get("name", "")
@@ -105,19 +105,16 @@ def obtener_ref_padre(item):
     google_info = item.get("google", [])
     caldav_info = item.get("caldavTasks", [])
     
-    # Buscar en Google Tasks
     if google_info:
         g = google_info[0]
-        for k in ["parentRemoteId", "parent_remote_id", "parent"]:
-            if g.get(k):
+        for k in ["parentRemoteId", "parent_remote_id", "parent", "parentUuid"]:
+            if g.get(k) and str(g[k]) != "0":
                 return str(g[k])
-    # Buscar en CalDAV
     if caldav_info:
         c = caldav_info[0]
-        for k in ["parent", "parentUuid"]:
-            if c.get(k):
+        for k in ["parent", "parentUuid", "parentRemoteId"]:
+            if c.get(k) and str(c[k]) != "0":
                 return str(c[k])
-    # Buscar en la tarea base
     if t.get("parentUuid"):
         return str(t["parentUuid"])
     if t.get("parent") and int(t["parent"]) > 0:
@@ -131,11 +128,15 @@ def procesar_tarea(item, notion_parent_page_id=None):
     uuid = obtener_uuid_tarea(item)
     
     titulo = t.get("title", "Sin título")
+    
+    # Diagnóstico para ver cómo guarda Tasks.org las subtareas
+    if titulo in ["Tarea", "Apuntes de clases", "Prueba 2"]:
+        print(f"DEBUG '{titulo}': task_keys={ {k:v for k,v in t.items() if 'parent' in k.lower() or 'id' in k.lower() or 'uuid' in k.lower()} } | google={google_info} | caldav={caldav_info}")
+
     descripcion = t.get("notes", "") or ""
     hecho = (t.get("completed", 0) or 0) > 0
     prioridad = PRIORIDADES.get(t.get("priority"))
 
-    # Detectar lista/proyecto
     nombre_lista = "Personal"
     if caldav_info:
         cal_id = str(caldav_info[0].get("calendar", ""))
@@ -151,7 +152,6 @@ def procesar_tarea(item, notion_parent_page_id=None):
         categoria = "Universidad"
         materia = nombre_lista
 
-    # Extraer todas las etiquetas
     nombres_etiquetas = []
     for tag_obj in item.get("tags", []):
         if tag_obj.get("name"):
@@ -182,7 +182,6 @@ def procesar_tarea(item, notion_parent_page_id=None):
         else:
             propiedades["Tipo de Tarea"] = {"select": {"name": nombres_etiquetas[0]}}
 
-    # Vincular sub-ítem a su tarea madre en "Proyecto o Actividad Grande"
     if notion_parent_page_id:
         propiedades[COLUMNA_MADRE] = {"relation": [{"id": notion_parent_page_id}]}
 
