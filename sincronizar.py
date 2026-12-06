@@ -50,13 +50,16 @@ def obtener_info_db():
     res = requests.get(f"https://api.notion.com/v1/databases/{DATABASE_ID}", headers=headers).json()
     props = res.get("properties", {})
     tipo_etiquetas = props.get("Tipo de Tarea", {}).get("type", "select")
-    # Detectar el nombre exacto de la columna de relación padre para sub-ítems
+    
+    # Buscar exactamente la columna de relación hacia la tarea madre ("Proyecto o Actividad")
     prop_padre = None
     for nombre, info in props.items():
-        if info.get("type") == "relation" and info.get("relation", {}).get("database_id") == DATABASE_ID:
-            if "proyecto" in nombre.lower() or "parent" in nombre.lower() or "padre" in nombre.lower():
+        if info.get("type") == "relation":
+            nombre_low = nombre.lower()
+            if "proyecto" in nombre_low or "parent" in nombre_low or "madre" in nombre_low:
                 prop_padre = nombre
                 break
+    print(f"Columna padre detectada en Notion: {prop_padre}")
     return tipo_etiquetas, prop_padre
 
 def buscar_pagina_existente(task_uuid):
@@ -93,8 +96,6 @@ for t in data_block.get("tagData", []):
             etiquetas_map[str(t[k])] = nombre_tag
 
 todas_las_tareas = data_block.get("tasks", [])
-
-# Guardar mapa de ID interno / UUID de Tasks -> Page ID de Notion
 mapa_tasks_a_notion = {}
 
 def obtener_uuid_tarea(item):
@@ -107,6 +108,18 @@ def obtener_uuid_tarea(item):
         or f"task_{t.get('id')}_{t.get('creationDate', '')}"
     )
     return str(raw_id)
+
+def obtener_ref_padre(item):
+    t = item["task"]
+    google_info = item.get("google", [])
+    # Revisar todas las formas en que Tasks.org guarda la tarea madre
+    if t.get("parentUuid"):
+        return str(t["parentUuid"])
+    if t.get("parent") and int(t["parent"]) > 0:
+        return str(t["parent"])
+    if google_info and google_info[0].get("parent"):
+        return str(google_info[0]["parent"])
+    return None
 
 def procesar_tarea(item, notion_parent_page_id=None):
     t = item["task"]
@@ -166,7 +179,7 @@ def procesar_tarea(item, notion_parent_page_id=None):
         else:
             propiedades["Tipo de Tarea"] = {"select": {"name": nombres_etiquetas[0]}}
 
-    # Si es subtarea y encontramos la columna de relación padre en Notion, vincularla
+    # Vincular sub-ítem a su tarea madre
     if notion_parent_page_id and prop_relacion_padre:
         propiedades[prop_relacion_padre] = {"relation": [{"id": notion_parent_page_id}]}
 
@@ -186,32 +199,33 @@ def procesar_tarea(item, notion_parent_page_id=None):
     
     if res.status_code in (200, 201):
         nueva_page_id = res.json()["id"]
+        # Guardar todas las posibles claves de identificación de esta tarea madre
         mapa_tasks_a_notion[uuid] = nueva_page_id
-        if t.get("id"):
+        if t.get("id") is not None:
             mapa_tasks_a_notion[str(t["id"])] = nueva_page_id
+        if t.get("uuid"):
+            mapa_tasks_a_notion[str(t["uuid"])] = nueva_page_id
+        if google_info and google_info[0].get("remoteId"):
+            mapa_tasks_a_notion[str(google_info[0]["remoteId"])] = nueva_page_id
     else:
         print(f"Error con tarea '{titulo}': {res.text}")
 
-# Separar tareas madre de subtareas (revisando tanto parent numérico como parentUuid)
 madres = []
 hijas = []
 
 for item in todas_las_tareas:
-    t = item["task"]
-    parent_num = t.get("parent") or 0
-    parent_uuid = t.get("parentUuid") or ""
-    if (parent_num and parent_num > 0) or parent_uuid:
+    if obtener_ref_padre(item):
         hijas.append(item)
     else:
         madres.append(item)
 
-# Paso 1: Sincronizar tareas madre
+print(f"Tareas madre: {len(madres)} | Subtareas hijas: {len(hijas)}")
+
 for m in madres:
     procesar_tarea(m)
 
-# Paso 2: Sincronizar subtareas vinculándolas a su tarea madre en Notion
 for h in hijas:
-    t = h["task"]
-    ref_padre = str(t.get("parentUuid") or t.get("parent") or "")
-    notion_padre_id = mapa_tasks_a_notion.get(ref_padre)
+    ref = obtener_ref_padre(h)
+    notion_padre_id = mapa_tasks_a_notion.get(ref)
+    print(f"Subtarea '{h['task'].get('title')}' -> ref padre: {ref} -> Notion ID: {notion_padre_id}")
     procesar_tarea(h, notion_parent_page_id=notion_padre_id)
