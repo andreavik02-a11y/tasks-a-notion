@@ -46,7 +46,13 @@ def descargar_ultimo_respaldo():
     fh.seek(0)
     return json.loads(fh.read().decode("utf-8"))
 
+def obtener_tipo_propiedad(nombre_prop):
+    res = requests.get(f"https://api.notion.com/v1/databases/{DATABASE_ID}", headers=headers).json()
+    return res.get("properties", {}).get(nombre_prop, {}).get("type", "select")
+
 def buscar_pagina_existente(task_uuid):
+    if not task_uuid:
+        return None
     url = f"https://api.notion.com/v1/databases/{DATABASE_ID}/query"
     query = {"filter": {"property": "ID_Tasks", "rich_text": {"equals": task_uuid}}}
     res = requests.post(url, headers=headers, json=query).json()
@@ -55,8 +61,9 @@ def buscar_pagina_existente(task_uuid):
 
 datos = descargar_ultimo_respaldo()
 data_block = datos.get("data", {})
+tipo_col_etiquetas = obtener_tipo_propiedad("Tipo de Tarea")
 
-# Mapear listas (soporta tanto CalDAV/local como Google Tasks)
+# Mapear listas
 listas = {}
 for l in data_block.get("caldavCalendars", []):
     clave = l.get("uuid") or l.get("cdl_uuid") or l.get("id")
@@ -71,23 +78,55 @@ for g in data_block.get("googleTaskLists", []):
 # Mapear etiquetas
 etiquetas_map = {}
 for t in data_block.get("tagData", []):
-    clave = t.get("remoteId") or t.get("id")
-    if clave:
-        etiquetas_map[str(clave)] = t.get("name", "")
+    for k in ["remoteId", "tagUid", "uuid", "id"]:
+        if t.get(k):
+            etiquetas_map[str(t[k])] = t.get("name", "")
 
-for item in data_block.get("tasks", []):
+# Agrupar subtareas por tarea madre
+todas_las_tareas = data_block.get("tasks", [])
+subtareas_por_padre = {}
+tareas_principales = []
+
+for item in todas_las_tareas:
     t = item["task"]
-    uuid = str(t.get("uuid") or t.get("id", ""))
+    padre_id = t.get("parent") or 0
+    if padre_id and padre_id > 0:
+        subtareas_por_padre.setdefault(padre_id, []).append(t)
+    else:
+        tareas_principales.append(item)
+
+for item in tareas_principales:
+    t = item["task"]
+    caldav_info = item.get("caldavTasks", [])
+    
+    # Generar ID único garantizado
+    raw_id = (
+        t.get("uuid")
+        or (caldav_info[0].get("remoteId") if caldav_info else None)
+        or (caldav_info[0].get("object") if caldav_info else None)
+        or f"task_{t.get('id')}_{t.get('creationDate', '')}"
+    )
+    uuid = str(raw_id)
+    
     titulo = t.get("title", "Sin título")
     descripcion = t.get("notes", "") or ""
+    
+    # Añadir subtareas a la descripción si existen
+    id_interno = t.get("id")
+    if id_interno in subtareas_por_padre:
+        lineas_sub = []
+        for sub in subtareas_por_padre[id_interno]:
+            check = "☑" if (sub.get("completed", 0) or 0) > 0 else "☐"
+            lineas_sub.append(f"{check} {sub.get('title', '')}")
+        bloque_sub = "Subtareas:\n" + "\n".join(lineas_sub)
+        descripcion = f"{descripcion}\n\n{bloque_sub}".strip()
+
     hecho = (t.get("completed", 0) or 0) > 0
     prioridad = PRIORIDADES.get(t.get("priority"))
 
-    # Detectar nombre de la lista/proyecto
+    # Detectar lista/proyecto
     nombre_lista = "Personal"
-    caldav_info = item.get("caldavTasks", [])
     google_info = item.get("google", [])
-    
     if caldav_info:
         cal_id = str(caldav_info[0].get("calendar", ""))
         nombre_lista = listas.get(cal_id, "Personal")
@@ -95,7 +134,6 @@ for item in data_block.get("tasks", []):
         g_id = str(google_info[0].get("list", ""))
         nombre_lista = listas.get(g_id, "Personal")
 
-    # Regla actualizada: Personal/Lista predeterminada vs. Universidad
     if nombre_lista.lower() in ["personal", "lista predeterminada", "default list"]:
         categoria = "Personal"
         materia = "No Aplica"
@@ -103,11 +141,14 @@ for item in data_block.get("tasks", []):
         categoria = "Universidad"
         materia = nombre_lista
 
-    tags_tarea = item.get("tags", [])
-    tipo_tarea = None
-    if tags_tarea:
-        tag_id = str(tags_tarea[0].get("tagUid") or tags_tarea[0].get("tag_uid", ""))
-        tipo_tarea = etiquetas_map.get(tag_id)
+    # Extraer todas las etiquetas de la tarea
+    nombres_etiquetas = []
+    for tag_obj in item.get("tags", []):
+        for k in ["tagUid", "tag_uid", "remoteId", "id"]:
+            val = tag_obj.get(k)
+            if val and str(val) in etiquetas_map:
+                nombres_etiquetas.append(etiquetas_map[str(val)])
+                break
 
     propiedades = {
         "Actividad": {"title": [{"text": {"content": titulo}}]},
@@ -122,8 +163,11 @@ for item in data_block.get("tasks", []):
     if prioridad:
         propiedades["Prioridad"] = {"select": {"name": prioridad}}
 
-    if tipo_tarea:
-        propiedades["Tipo de Tarea"] = {"select": {"name": tipo_tarea}}
+    if nombres_etiquetas:
+        if tipo_col_etiquetas == "multi_select":
+            propiedades["Tipo de Tarea"] = {"multi_select": [{"name": e} for e in nombres_etiquetas]}
+        else:
+            propiedades["Tipo de Tarea"] = {"select": {"name": nombres_etiquetas[0]}}
 
     due_ts = t.get("dueDate", 0)
     if due_ts and due_ts > 0:
